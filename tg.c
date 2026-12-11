@@ -6954,73 +6954,8 @@ static bool collection_covered(const struct tg_geom *collection,
     return ctx.covered;
 }
 
-// Find the next polygon boundary along a segment. Repeated indexed searches
-// avoid allocating a list of intersections in a predicate.
-struct collection_split_ctx {
-    struct tg_segment seg;
-    double start;
-    double end;
-};
-
-static void collection_split_at(struct collection_split_ctx *ctx, double t) {
-    if (t > ctx->start && t < ctx->end) ctx->end = t;
-}
-
-static bool collection_split_segment(struct tg_segment seg, int index,
-    void *udata)
-{
-    (void)index;
-    struct collection_split_ctx *ctx = udata;
-    if (!tg_segment_intersects_segment(ctx->seg, seg)) return true;
-    double rx = ctx->seg.b.x-ctx->seg.a.x;
-    double ry = ctx->seg.b.y-ctx->seg.a.y;
-    double sx = seg.b.x-seg.a.x;
-    double sy = seg.b.y-seg.a.y;
-    double cross = rx*sy-ry*sx;
-    if (cross != 0) {
-        collection_split_at(ctx,
-            ((seg.a.x-ctx->seg.a.x)*sy-(seg.a.y-ctx->seg.a.y)*sx)/cross);
-    } else {
-        // Collinear overlaps can start or end at either polygon vertex.
-        struct tg_point points[] = { seg.a, seg.b };
-        for (int i = 0; i < 2; i++) {
-            double t = fabs(rx) > fabs(ry) ?
-                (points[i].x-ctx->seg.a.x)/rx :
-                (points[i].y-ctx->seg.a.y)/ry;
-            collection_split_at(ctx, t);
-        }
-    }
-    return true;
-}
-
-static bool collection_split_poly(const struct tg_geom *geom, void *udata) {
-    const struct tg_poly *poly = tg_geom_poly(geom);
-    if (poly) {
-        struct collection_split_ctx *ctx = udata;
-        struct tg_rect rect = tg_segment_rect(ctx->seg);
-        tg_ring_search(tg_poly_exterior(poly), rect, collection_split_segment,
-            ctx);
-        for (int i = 0; i < tg_poly_num_holes(poly); i++) {
-            tg_ring_search(tg_poly_hole_at(poly, i), rect,
-                collection_split_segment, ctx);
-        }
-    }
-    return true;
-}
-
-static struct tg_point collection_segment_point(struct tg_segment seg,
-    double t)
-{
-    if (t == 0) return seg.a;
-    if (t == 1) return seg.b;
-    return (struct tg_point){
-        seg.a.x+(seg.b.x-seg.a.x)*t, seg.a.y+(seg.b.y-seg.a.y)*t,
-    };
-}
-
 struct collection_parts_ctx {
     const struct tg_geom *collection;
-    const struct tg_geom *multiline;
     int dim;
     bool (*iter)(const struct tg_geom*, void*);
     void *udata;
@@ -7031,13 +6966,6 @@ static bool collection_parts_iter(const struct tg_geom *geom, void *udata) {
     if (tg_geom_is_empty(geom)) return true;
     if (geom->head.base == BASE_GEOM) {
         switch (geom->head.type) {
-        case TG_MULTILINESTRING: {
-            if (ctx->dim <= 1) return ctx->iter(geom, ctx->udata);
-            // Keep the whole MultiLineString when classifying its vertices.
-            struct collection_parts_ctx lines = *ctx;
-            lines.multiline = geom;
-            return geom_foreach(geom, collection_parts_iter, &lines);
-        }
         case TG_MULTIPOINT:
         case TG_MULTIPOLYGON:
         case TG_GEOMETRYCOLLECTION:
@@ -7047,61 +6975,13 @@ static bool collection_parts_iter(const struct tg_geom *geom, void *udata) {
         }
     }
     int dim = tg_geom_de9im_dims(geom);
-    if (dim >= ctx->dim) return ctx->iter(geom, ctx->udata);
-    if (collection_covered(ctx->collection, geom, dim)) return true;
-    if (dim == 0) return ctx->iter(geom, ctx->udata);
-
-    // A lower-dimensional line may be only partly covered by polygons.
-    // Visit its uncovered intervals; the polygons represent the covered ones.
-    const struct tg_line *line = tg_geom_line(geom);
-    for (int i = 0; i < tg_line_num_segments(line); i++) {
-        struct tg_segment seg = tg_line_segment_at(line, i);
-        if (pteq(seg.a, seg.b)) continue;
-        struct collection_split_ctx split = { .seg = seg, .end = 1 };
-        do {
-            split.end = 1;
-            collection_foreach(ctx->collection, collection_split_poly, &split);
-            struct boxed_point midpoint = {
-                .head = { .base = BASE_POINT, .type = TG_POINT },
-                .point = collection_segment_point(seg,
-                    split.start+(split.end-split.start)/2),
-            };
-            if (!collection_covered(ctx->collection,
-                (const struct tg_geom*)&midpoint, 1))
-            {
-                struct tg_ring *part = stack_ring();
-                part->head.base = BASE_LINE;
-                part->head.type = TG_LINESTRING;
-                part->npoints = 2;
-                part->nsegs = 1;
-                part->points[0] = collection_segment_point(seg, split.start);
-                part->points[1] = collection_segment_point(seg, split.end);
-                part->rect = tg_segment_rect((struct tg_segment){
-                    part->points[0], part->points[1],
-                });
-                if (!ctx->iter((const struct tg_geom*)part, ctx->udata)) {
-                    return false;
-                }
-            }
-            split.start = split.end;
-        } while (split.start < 1);
+    // Only suppress a lower-dimensional component when a higher-dimensional
+    // component covers it. Uncovered components still contribute interior.
+    // Partially covered components are not clipped or combined here.
+    if (dim < ctx->dim && collection_covered(ctx->collection, geom, dim)) {
+        return true;
     }
-    // Splitting at original vertices must not turn line interior into boundary.
-    for (int i = 0; i < tg_line_num_points(line); i++) {
-        struct boxed_point point = {
-            .head = { .base = BASE_POINT, .type = TG_POINT },
-            .point = tg_line_point_at(line, i),
-        };
-        if (!multiline_boundary_point(
-            ctx->multiline ? ctx->multiline : geom, point.point) &&
-            !collection_covered(ctx->collection,
-                (const struct tg_geom*)&point, 1) &&
-            !ctx->iter((const struct tg_geom*)&point, ctx->udata))
-        {
-            return false;
-        }
-    }
-    return true;
+    return ctx->iter(geom, ctx->udata);
 }
 
 static bool collection_parts(const struct tg_geom *geom, int dim,
